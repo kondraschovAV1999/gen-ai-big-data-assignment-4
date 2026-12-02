@@ -1,2 +1,12 @@
 sdv
 sdmetrics
+matplotlib
+pandas
+numpy
+kagglehub
+typesafe_sdk
+python-dotenv
+scikit-learn
+duckdb
+xgboost
+lightgbm
