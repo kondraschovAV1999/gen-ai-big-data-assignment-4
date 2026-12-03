@@ -9,7 +9,7 @@ from sklearn.pipeline import Pipeline
 
 from src.utils.SynthesisEngine import SynthesisEngine
 from src.utils.config.config import PipelineConfig, DEFAULT_DATE_COLS, DEFAULT_RAW_NUM_COLS, DEFAULT_RAW_CAT_COLS, \
-    logger, SynthesizerSpec, QualityEvaluationBundle
+    logger, SynthesizerSpec, QualityEvaluationBundle, PipelineCache
 from src.utils.data.DataManager import KKBoxDataManager
 from src.utils.evaluation.QualityEvaluator import SyntheticQualityEvaluator
 from src.utils.evaluation.TSTREvaluator import TSTRBenchmarkEvaluator
@@ -49,21 +49,41 @@ class TSTRPipeline:
         self.fit_df_: pd.DataFrame | None = None
         self.fit_data_: dict[str, pd.DataFrame] | None = None
         self.metadata_: Metadata | None = None
-
+        self.synthesizer_specs_: list[SynthesizerSpec] = []
+        self.fitted_synthesizers_: dict[str, Any] = {}
         self.synthetic_datasets_: dict[str, dict[str, pd.DataFrame]] = {}
         self.quality_bundle_: QualityEvaluationBundle | None = None
         self.benchmark_results_: pd.DataFrame | None = None
         self.benchmark_comparison_: pd.DataFrame | None = None
 
-    # Step 1: Load data
-    def load_data(self) -> 'TSTRPipeline':
+    def set_output_dir(self, output_dir: Path | str) -> 'TSTRPipeline':
+        """Redirect output_dir between scenario ratios without reloading data."""
+        self.config.output_dir = Path(output_dir)
+        self.config.output_dir.mkdir(parents=True, exist_ok=True)
+        if self.metadata_ is not None:
+            meta_path = self.config.output_dir / f"{self.config.table_name}_metadata.json"
+            self.metadata_.save_to_json(str(meta_path), mode="overwrite")
+        return self
+
+        # Step 1: Load data
+
+    def load_data(
+            self,
+            cached_test_ids: pd.DataFrame | None = None,
+            cached_test_tx: pd.DataFrame | None = None,
+            cached_labels: pd.DataFrame | None = None,
+    ) -> 'TSTRPipeline':
         (
             self.train_transactions_,
             self.test_transactions_,
             self.y_train_raw_,
             self.y_test_raw_,
             self.labels_,
-        ) = self.data_manager.load_raw_splits()
+        ) = self.data_manager.load_raw_splits(
+            cached_test_ids=cached_test_ids,
+            cached_test_tx=cached_test_tx,
+            cached_labels=cached_labels,
+        )
         return self
 
     # Step 2: Validate data
@@ -212,24 +232,29 @@ class TSTRPipeline:
     def visualize_results(
             self,
             distribution_features: Sequence[str] | None = None,
+            plot_type: str = "auto",
+            bins: int = 30,
             show: bool = True,
             save: bool = True,
-    ) -> dict[str, plt.Figure]:
-        """Generate classifier, quality, and feature distribution figures."""
-        figures: dict[str, plt.Figure] = {}
-        out = self.config.output_dir
+            output_dir: Path | str | None = None,
+    ) -> dict[str, dict[str, plt.Figure]]:
+        """Generate classifier, quality, and feature distribution figures into subfolders."""
+        figures: dict[str, dict[str, plt.Figure]] = {}
+        target_dir = (
+            Path(output_dir) if output_dir is not None else self.config.output_dir
+        ) if save else None
 
         if self.benchmark_results_ is not None:
             figures["classifier_metrics"] = self.visualizer.plot_classifier_metrics(
                 self.benchmark_results_,
-                save_path=(out / "tstr_classifier_metrics.png") if save else None,
+                save_dir=target_dir,
                 show=show,
             )
 
         if self.quality_bundle_ is not None:
-            figures["quality_scores"] = self.visualizer.plot_quality_scores(
+            figures["quality_reports"] = self.visualizer.plot_quality_scores(
                 self.quality_bundle_,
-                save_path=(out / "synthetic_quality_scores.png") if save else None,
+                save_dir=target_dir,
                 show=show,
             )
 
@@ -239,7 +264,9 @@ class TSTRPipeline:
                 self.synthetic_datasets_,
                 table_name=self.config.table_name,
                 features=distribution_features,
-                save_path=(out / "feature_distributions.png") if save else None,
+                save_dir=target_dir,
+                plot_type=plot_type,
+                bins=bins,
                 show=show,
             )
 
@@ -251,6 +278,14 @@ class TSTRPipeline:
         saved: dict[str, Path] = {}
         out = self.config.output_dir
         table_name = self.config.table_name
+
+        if self.fit_df_ is not None:
+            real_path = save_dataframe_safe(
+                self.fit_df_,
+                out / f"{table_name}_real_train",
+                preferred_format=self.config.save_format,
+            )
+            saved["real_train"] = real_path
 
         for name, synth_data in self.synthetic_datasets_.items():
             path = save_dataframe_safe(
@@ -300,16 +335,124 @@ class TSTRPipeline:
             synthesizers: Sequence[SynthesizerSpec] | None = None,
             classifiers: Mapping[str, Pipeline] | None = None,
             distribution_features: Sequence[str] | None = None,
-            show_plots: bool = True,
+            show_plots: bool = False,
             save_outputs: bool = True,
+            cache: PipelineCache | None = None,
     ) -> dict[str, Any]:
-        """Execute the complete 10-step pipeline end to end."""
-        self.load_data()
-        self.validate_data()
-        self.clean_data()
-        self.build_user_datasets()
-        self.prepare_synth_data()
-        self.generate_synthetic_datasets(synthesizers=synthesizers)
+        """
+        Execute the full end-to-end 10-step pipeline.
+
+        Pass a shared `PipelineCache()` instance across scenario loops to avoid
+        reloading the test set, re-cleaning/aggregating data, and refitting
+        synthesizers when only `num_rows` (ratio) or `train_size` changes.
+        """
+        self.config.output_dir.mkdir(parents=True, exist_ok=True)
+
+        test_key = (
+            self.config.test_size,
+            self.config.seed,
+            self.config.churn_ratio,
+            self.config.cutoff_date,
+        )
+        prep_key = (
+            self.config.train_size,
+            self.config.test_size,
+            self.config.seed,
+            self.config.churn_ratio,
+            self.config.cutoff_date,
+            self.config.synth_sample_size,
+            self.config.ref_expire_date,
+            self.config.total_secs_clip_quantile,
+            self.config.table_name,
+            self.config.target_col,
+        )
+
+        # Steps 1–5: Load, validate, clean, aggregate, and prepare SDV metadata
+        if cache is not None and prep_key in cache.prepared_splits:
+            logger.info(
+                "Cache hit for prepared splits (train_size=%d, test_size=%d) — "
+                "skipping load, validation, cleaning, and feature aggregation.",
+                self.config.train_size,
+                self.config.test_size,
+            )
+            cached_prep = cache.prepared_splits[prep_key]
+            self.X_train_ = cached_prep["X_train"]
+            self.y_train_ = cached_prep["y_train"]
+            self.X_test_ = cached_prep["X_test"]
+            self.y_test_ = cached_prep["y_test"]
+            self.fit_df_ = cached_prep["fit_df"].copy()
+            self.fit_data_ = {self.config.table_name: self.fit_df_}
+            self.metadata_ = cached_prep["metadata"]
+            self.data_manager.total_secs_cap_ = cached_prep["total_secs_cap"]
+
+            meta_path = self.config.output_dir / f"{self.config.table_name}_metadata.json"
+            self.metadata_.save_to_json(str(meta_path), mode="overwrite")
+        else:
+            cached_test_ids = cached_test_tx = cached_labels = None
+            if cache is not None and test_key in cache.raw_test_splits:
+                cached_test_ids, cached_test_tx, cached_labels = cache.raw_test_splits[test_key]
+
+            self.load_data(
+                cached_test_ids=cached_test_ids,
+                cached_test_tx=cached_test_tx,
+                cached_labels=cached_labels,
+            )
+
+            if cache is not None and test_key not in cache.raw_test_splits:
+                cache.raw_test_splits[test_key] = (
+                    self.data_manager.last_test_ids_.copy(),
+                    self.test_transactions_.copy(),
+                    self.labels_.copy(),
+                )
+
+            self.validate_data()
+            self.clean_data()
+            self.build_user_datasets()
+            self.prepare_synth_data()
+
+            if cache is not None:
+                cache.prepared_splits[prep_key] = {
+                    "X_train": self.X_train_,
+                    "y_train": self.y_train_,
+                    "X_test": self.X_test_,
+                    "y_test": self.y_test_,
+                    "fit_df": self.fit_df_.copy(),
+                    "metadata": self.metadata_,
+                    "total_secs_cap": self.data_manager.total_secs_cap_,
+                }
+
+        # Steps 6–7: Fit (with cache reuse) and sample each synthesizer
+        specs = list(synthesizers) if synthesizers is not None else build_default_synthesizers()
+        self.synthesizer_specs_ = specs
+        self.fitted_synthesizers_ = {}
+        self.synthetic_datasets_ = {}
+
+        for spec in specs:
+            synth_key = (
+                prep_key,
+                spec.name,
+                spec.synthesizer_cls.__qualname__,
+                spec.per_class,
+                _freeze_for_cache(spec.kwargs),
+            )
+            if cache is not None and synth_key in cache.fitted_synthesizers:
+                logger.info(
+                    "Cache hit for fitted synthesizer '%s' — sampling %s rows directly.",
+                    spec.name,
+                    spec.num_rows if spec.num_rows is not None else len(self.fit_df_),
+                )
+                fitted = cache.fitted_synthesizers[synth_key]
+            else:
+                fitted = self.synthesis_engine.fit_one(spec, self.fit_df_, self.metadata_)
+                if cache is not None:
+                    cache.fitted_synthesizers[synth_key] = fitted
+
+            self.fitted_synthesizers_[spec.name] = fitted
+            self.synthetic_datasets_[spec.name] = self.synthesis_engine.sample_one(
+                spec, fitted, self.fit_df_
+            )
+
+        # Steps 8–10: Evaluate quality, benchmark classifiers, visualize, and save
         self.evaluate_synthetic_quality()
         self.evaluate_classifiers(classifiers=classifiers)
         figures = self.visualize_results(
@@ -320,6 +463,13 @@ class TSTRPipeline:
         saved_paths = self.save_outputs() if save_outputs else {}
 
         return {
+            "X_train": self.X_train_,
+            "y_train": self.y_train_,
+            "X_test": self.X_test_,
+            "y_test": self.y_test_,
+            "fit_df": self.fit_df_,
+            "metadata": self.metadata_,
+            "synthetic_datasets": self.synthetic_datasets_,
             "quality_bundle": self.quality_bundle_,
             "benchmark_results": self.benchmark_results_,
             "benchmark_comparison": self.benchmark_comparison_,
@@ -328,79 +478,86 @@ class TSTRPipeline:
         }
 
 
+def _freeze_for_cache(value: Any) -> Any:
+    """Recursively convert kwargs (dicts, lists, sets) into hashable cache keys."""
+    if isinstance(value, dict):
+        return tuple(sorted((k, _freeze_for_cache(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_for_cache(v) for v in value)
+    if isinstance(value, set):
+        return frozenset(_freeze_for_cache(v) for v in value)
+    try:
+        hash(value)
+        return value
+    except TypeError:
+        return repr(value)
+
+
 if __name__ == "__main__":
-    config = PipelineConfig(
-        seed=42,
-        cutoff_date="2017-01-31",
-        train_size=10_000,
-        test_size=10_000,
-        churn_ratio=0.06,
-        output_dir=Path("output/kkbox_experiment_1"),
-        save_format="parquet",  # Automatically falls back to CSV if pyarrow errors
-    )
+    train_sizes = [20, 30, 40, 50]
+    test_size = 100_000
+    ratios = [1, 2, 5, 8, 10]
 
-    # Pass any set of SDV synthesizers (joint or per-class)
-    custom_synthesizers = [
-        SynthesizerSpec(
-            name="gaussian_copula",
-            synthesizer_cls=GaussianCopulaSynthesizer,
-            kwargs={"default_distribution": "truncnorm"},
-            per_class=False,
-        ),
-        SynthesizerSpec(
-            name="tvae",
-            synthesizer_cls=TVAESynthesizer,
-            kwargs={"epochs": 500, "batch_size": 1500, "verbose": True},
-            per_class=False,
-        ),
-        SynthesizerSpec(
-            name="tvae_balanced",
-            synthesizer_cls=TVAESynthesizer,
-            kwargs={"epochs": 300, "batch_size": 1000, "verbose": True},
-            per_class=True,
-            # Optional: set target_class_ratios={0: 0.5, 1: 0.5} to rebalance churn
-        ),
-        SynthesizerSpec(
-            name="CTGAN",
-            synthesizer_cls=CTGANSynthesizer,
-            kwargs={"epochs": 300, "batch_size": 1000, "verbose": True},
-        ),
-        SynthesizerSpec(
-            name="CopulaGAN",
-            synthesizer_cls=CopulaGANSynthesizer,
-            kwargs={"epochs": 300, "batch_size": 1000, "verbose": True, "default_distribution": "truncnorm"},
-        )
-    ]
+    # Single shared cache across all train_sizes and ratios
+    cache = PipelineCache()
 
-    # Pass any dict of sklearn Pipelines
-    custom_classifiers = build_default_classifiers(seed=config.seed)
+    for train_size in train_sizes:
+        for ratio in ratios:
+            synth_train_size = train_size * ratio
+            logger.info("Running train_size=%d with ratio=%d (%d synth rows).", train_size, ratio, synth_train_size)
 
-    pipeline = TSTRPipeline(config)
-    artifacts = pipeline.run(
-        synthesizers=custom_synthesizers,
-        classifiers=custom_classifiers,
-        show_plots=False,
-        save_outputs=True,
-    )
+            config = PipelineConfig(
+                seed=42,
+                cutoff_date="2017-01-31",
+                train_size=train_size,
+                test_size=test_size,
+                churn_ratio=0.06,
+                output_dir=Path(f"output/scenarios/small/{train_size}_gen_{synth_train_size}"),
+                save_format="parquet",
+            )
 
-    print("\n=== Synthetic Data Quality Summary ===")
-    print(artifacts["quality_bundle"].summary.round(4).to_string(index=False))
-
-    print("\n=== TSTR Classifier Benchmark ===")
-    print(
-        artifacts["benchmark_results"][
-            [
-                "training_data",
-                "model",
-                "precision",
-                "recall",
-                "f1",
-                "balanced_accuracy",
-                "roc_auc",
-                "pr_auc",
-                "status",
+            custom_synthesizers = [
+                SynthesizerSpec(
+                    name="gaussian_copula",
+                    synthesizer_cls=GaussianCopulaSynthesizer,
+                    kwargs={"default_distribution": "truncnorm"},
+                    per_class=False,
+                ),
+                SynthesizerSpec(
+                    name="tvae",
+                    synthesizer_cls=TVAESynthesizer,
+                    kwargs={"epochs": 500, "batch_size": 1500, "verbose": True},
+                    per_class=False,
+                ),
+                SynthesizerSpec(
+                    name="tvae_balanced",
+                    synthesizer_cls=TVAESynthesizer,
+                    kwargs={"epochs": 300, "batch_size": 1000, "verbose": True},
+                    per_class=True,
+                    # Optional: set target_class_ratios={0: 0.5, 1: 0.5} to rebalance churn
+                ),
+                SynthesizerSpec(
+                    name="CTGAN",
+                    synthesizer_cls=CTGANSynthesizer,
+                    kwargs={"epochs": 300, "batch_size": 1000, "verbose": True},
+                ),
+                SynthesizerSpec(
+                    name="CopulaGAN",
+                    synthesizer_cls=CopulaGANSynthesizer,
+                    kwargs={"epochs": 300, "batch_size": 1000, "verbose": True, "default_distribution": "truncnorm"},
+                )
             ]
-        ]
-        .round(4)
-        .to_string(index=False)
-    )
+
+            custom_classifiers = build_default_classifiers(seed=config.seed)
+
+            pipeline = TSTRPipeline(config)
+            artifacts = pipeline.run(
+                synthesizers=custom_synthesizers,
+                classifiers=custom_classifiers,
+                show_plots=False,
+                save_outputs=True,
+                cache=cache,
+            )
+
+            print("\n=== Synthetic Data Quality Summary ===")
+            print(artifacts["quality_bundle"].summary.round(4).to_string(index=False))
