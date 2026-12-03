@@ -15,12 +15,19 @@ class KKBoxDataManager:
     def __init__(self, config: PipelineConfig) -> None:
         self.config = config
         self.total_secs_cap_: float | None = None
+        self.last_test_ids_: pd.DataFrame | None = None
 
     def load_raw_splits(
-            self,
+        self,
+        cached_test_ids: pd.DataFrame | None = None,
+        cached_test_tx: pd.DataFrame | None = None,
+        cached_labels: pd.DataFrame | None = None,
     ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         """
         Sample disjoint user splits and load transactions & labels via `src.utils.data`.
+
+        If `cached_test_ids` and `cached_test_tx` are provided and match the sampled
+        test user IDs, the expensive test transaction load is skipped.
 
         Returns:
             (train_transactions, test_transactions, y_train_df, y_test_df, all_labels_df)
@@ -38,14 +45,29 @@ class KKBoxDataManager:
             seed=self.config.seed,
             churn_ratio=self.config.churn_ratio,
         )
+        self.last_test_ids_ = test_ids
 
         train_tx = load(
             train_ids["msno"].tolist(), cutoff_date=self.config.cutoff_date
         )
-        test_tx = load(
-            test_ids["msno"].tolist(), cutoff_date=self.config.cutoff_date
-        )
-        labels = load_labels()
+
+        # Reuse preloaded test transactions when the sampled test users are identical
+        if (
+            cached_test_tx is not None
+            and cached_test_ids is not None
+            and set(test_ids["msno"]) == set(cached_test_ids["msno"])
+        ):
+            logger.info(
+                "Reusing cached raw test transactions (%d rows) — skipping disk/DB load.",
+                len(cached_test_tx),
+            )
+            test_tx = cached_test_tx.copy()
+        else:
+            test_tx = load(
+                test_ids["msno"].tolist(), cutoff_date=self.config.cutoff_date
+            )
+
+        labels = cached_labels.copy() if cached_labels is not None else load_labels()
 
         y_train = labels[labels["msno"].isin(train_tx["msno"])].copy()
         y_test = labels[labels["msno"].isin(test_tx["msno"])].copy()
