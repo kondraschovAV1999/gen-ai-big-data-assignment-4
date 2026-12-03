@@ -10,3 +10,6 @@ scikit-learn
 duckdb
 xgboost
 lightgbm
+seaborn
+pyarrow
+fastparquet
