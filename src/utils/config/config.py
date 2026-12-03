@@ -99,11 +99,34 @@ class PipelineConfig:
     output_dir: Path | str = Path("output")
     save_format: str = "parquet"  # "parquet" (auto-falls back to csv) or "csv"
     verbose: bool = True
+    synth_sample_size: int = 10_000
 
     def __post_init__(self) -> None:
         self.output_dir = Path(self.output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
+@dataclass
+class PipelineCache:
+    """
+    In-memory cache passed to `TSTRPipeline.run(..., cache=cache)` across scenarios.
+
+    Caches three expensive layers automatically:
+      1. Raw test transactions + labels (shared across all train_sizes).
+      2. Cleaned & aggregated X/y + SDV metadata (shared across all ratios per train_size).
+      3. Fitted SDV synthesizers (shared across all ratios; only `.sample(num_rows)` reruns).
+    """
+
+    raw_test_splits: dict[tuple[Any, ...], tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]] = field(
+        default_factory=dict
+    )
+    prepared_splits: dict[tuple[Any, ...], dict[str, Any]] = field(default_factory=dict)
+    fitted_synthesizers: dict[tuple[Any, ...], Any] = field(default_factory=dict)
+
+    def clear(self) -> None:
+        """Free all cached DataFrames and fitted synthesizers."""
+        self.raw_test_splits.clear()
+        self.prepared_splits.clear()
+        self.fitted_synthesizers.clear()
 
 @dataclass
 class SynthesizerSpec:
